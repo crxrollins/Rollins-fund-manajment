@@ -15,6 +15,7 @@ const TYPES = {
   other: { label: 'Other', icon: '◆', from: '#2a2a2e', to: '#55555c' },
 };
 const empty = { name: '', type: 'bank', currency: 'USD', notes: '' };
+const emptyPending = { title: '', amount: '', currency: 'USD', project_id: '', expected_month: '', days_worked: '', notes: '' };
 
 function toCurrency(tx, accCurrency) {
   const amount = Number(tx.amount || 0);
@@ -26,20 +27,28 @@ function toCurrency(tx, accCurrency) {
 export default function Accounts() {
   const [accounts, setAccounts] = useState([]);
   const [tx, setTx] = useState([]);
+  const [pending, setPending] = useState([]);
+  const [projects, setProjects] = useState([]);
   const [form, setForm] = useState(empty);
+  const [pForm, setPForm] = useState(emptyPending);
   const [editId, setEditId] = useState(null);
+  const [pEditId, setPEditId] = useState(null);
   const [open, setOpen] = useState(false);
+  const [pOpen, setPOpen] = useState(false);
   const [error, setError] = useState('');
   const [tab, setTab] = useState('all');
   const [selected, setSelected] = useState(null);
   const [loading, setLoading] = useState(true);
 
   async function load() {
-    const [a, t] = await Promise.all([
+    const [a, t, pp, pr] = await Promise.all([
       supabase.from('accounts').select('*').order('created_at'),
       supabase.from('transactions').select('*').order('tx_date', { ascending: false }),
+      supabase.from('pending_payments').select('*').order('created_at', { ascending: false }),
+      supabase.from('projects').select('id,name'),
     ]);
-    setAccounts(a.data || []); setTx(t.data || []); setLoading(false);
+    setAccounts(a.data || []); setTx(t.data || []); setPending(pp.data || []); setProjects(pr.data || []);
+    setLoading(false);
   }
   useEffect(() => { load(); }, []);
 
@@ -66,6 +75,10 @@ export default function Accounts() {
   const totalIn = accounts.reduce((s, a) => s + (a.currency === 'USD' ? stats[a.id]?.inflow || 0 : (stats[a.id]?.inflow || 0) / RATE), 0);
   const totalOut = accounts.reduce((s, a) => s + (a.currency === 'USD' ? stats[a.id]?.outflow || 0 : (stats[a.id]?.outflow || 0) / RATE), 0);
 
+  const waiting = pending.filter((p) => p.status === 'pending');
+  const pendingUSD = waiting.reduce((s, p) => s + (p.currency === 'USD' ? Number(p.amount) : Number(p.amount) / RATE), 0);
+  const projName = (id) => projects.find((p) => p.id === id)?.name || 'No project';
+
   const shown = accounts.filter((a) => tab === 'all' || a.type === tab);
   const tabs = ['all', ...Object.keys(TYPES).filter((k) => accounts.some((a) => a.type === k))];
   const sel = accounts.find((a) => a.id === selected);
@@ -85,11 +98,55 @@ export default function Accounts() {
     setSelected(null); load();
   }
 
+  async function savePending(e) {
+    e.preventDefault(); setError('');
+    const payload = {
+      title: pForm.title, amount: Number(pForm.amount || 0), currency: pForm.currency,
+      project_id: pForm.project_id || null, expected_month: pForm.expected_month || null,
+      days_worked: pForm.days_worked === '' ? null : Number(pForm.days_worked), notes: pForm.notes,
+    };
+    const q = pEditId ? supabase.from('pending_payments').update(payload).eq('id', pEditId) : supabase.from('pending_payments').insert(payload);
+    const { error } = await q;
+    if (error) return setError(error.message);
+    setPOpen(false); setPForm(emptyPending); setPEditId(null); load();
+  }
+
+  async function removePending(id) {
+    if (!confirm('Delete this pending entry?')) return;
+    await supabase.from('pending_payments').delete().eq('id', id);
+    load();
+  }
+
+  async function markReceived(p) {
+    if (!confirm('Mark this payment as received?')) return;
+    await supabase.from('pending_payments').update({ status: 'received' }).eq('id', p.id);
+    if (p.project_id) {
+      const { data } = await supabase.from('projects').select('received,currency').eq('id', p.project_id).maybeSingle();
+      if (data) {
+        let add = Number(p.amount);
+        if (data.currency !== p.currency) add = data.currency === 'USD' ? add / RATE : add * RATE;
+        await supabase.from('projects').update({ received: Number(data.received || 0) + add }).eq('id', p.project_id);
+      }
+    }
+    load();
+  }
+
+  function editPending(p) {
+    setPForm({
+      title: p.title, amount: String(p.amount), currency: p.currency, project_id: p.project_id || '',
+      expected_month: p.expected_month || '', days_worked: p.days_worked ?? '', notes: p.notes || '',
+    });
+    setPEditId(p.id); setPOpen(true);
+  }
+
   return (
     <AppShell>
       <div className="header-row">
         <div><h1>Accounts</h1><p className="sub" style={{ marginBottom: 0 }}>Every bank, wallet and platform where your money lives.</p></div>
-        <button className="btn" onClick={() => { setForm(empty); setEditId(null); setOpen(true); }}>+ Add account</button>
+        <div className="row" style={{ maxWidth: 360 }}>
+          <button className="btn-ghost" onClick={() => { setPForm(emptyPending); setPEditId(null); setPOpen(true); }}>+ Add pending</button>
+          <button className="btn" onClick={() => { setForm(empty); setEditId(null); setOpen(true); }}>+ Add account</button>
+        </div>
       </div>
 
       <div className="grid grid-4" style={{ marginBottom: 20 }}>
@@ -97,6 +154,11 @@ export default function Accounts() {
         <div className="card"><div className="stat-label">Accounts</div><div className="stat-value">{accounts.length}</div></div>
         <div className="card"><div className="stat-label">Total deposited</div><div className="stat-value green">{money(totalIn, 'USD')}</div></div>
         <div className="card"><div className="stat-label">Total withdrawn</div><div className="stat-value red">{money(totalOut, 'USD')}</div></div>
+        <div className="card" style={{ borderTopColor: '#e8a317' }}>
+          <div className="stat-label">Total pending balance</div>
+          <div className="stat-value amber">{money(pendingUSD, 'USD')}</div>
+          <div className="sub" style={{ marginBottom: 0, fontSize: 12 }}>{waiting.length} payment{waiting.length === 1 ? '' : 's'} waiting</div>
+        </div>
       </div>
 
       {accounts.length > 0 && (
@@ -153,6 +215,41 @@ export default function Accounts() {
         })}
       </div>
 
+      <div className="card" style={{ marginTop: 24, borderTopColor: '#e8a317' }}>
+        <div className="header-row" style={{ marginBottom: 12 }}>
+          <div>
+            <h2 style={{ marginBottom: 2 }}>Pending payments</h2>
+            <p className="sub" style={{ marginBottom: 0, fontSize: 13 }}>Money you have earned but not received yet.</p>
+          </div>
+          <div style={{ textAlign: 'right' }}><div className="stat-label">Total pending</div><div className="amber" style={{ fontWeight: 800, fontSize: 22 }}>{money(pendingUSD, 'USD')}</div></div>
+        </div>
+        {waiting.length === 0 ? (
+          <p className="sub" style={{ marginBottom: 0 }}>Nothing pending. Use "Add pending" when you are owed a payment.</p>
+        ) : (
+          <div className="table-wrap">
+            <table>
+              <thead><tr><th>For</th><th>Project</th><th>Expected</th><th>Days</th><th style={{ textAlign: 'right' }}>Amount</th><th></th></tr></thead>
+              <tbody>
+                {waiting.map((p) => (
+                  <tr key={p.id}>
+                    <td><b>{p.title}</b>{p.notes && <div className="sub" style={{ marginBottom: 0, fontSize: 12 }}>{p.notes}</div>}</td>
+                    <td>{projName(p.project_id)}</td>
+                    <td>{p.expected_month || '-'}</td>
+                    <td>{p.days_worked ?? '-'}</td>
+                    <td style={{ textAlign: 'right', fontWeight: 700 }} className="amber">{money(p.amount, p.currency)}</td>
+                    <td style={{ whiteSpace: 'nowrap', textAlign: 'right' }}>
+                      <button className="btn" style={{ padding: '5px 10px', fontSize: 12, marginRight: 6 }} onClick={() => markReceived(p)}>Mark received</button>
+                      <button className="btn-ghost" style={{ padding: '4px 10px', marginRight: 6 }} onClick={() => editPending(p)}>Edit</button>
+                      <button className="btn-danger" onClick={() => removePending(p.id)}>Delete</button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+
       {sel && (
         <div className="modal-bg" onClick={() => setSelected(null)}>
           <div className="card modal" onClick={(e) => e.stopPropagation()}>
@@ -204,6 +301,39 @@ export default function Accounts() {
             <div className="row" style={{ marginTop: 18 }}>
               <button className="btn">Save</button>
               <button type="button" className="btn-ghost" onClick={() => setOpen(false)}>Cancel</button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {pOpen && (
+        <div className="modal-bg" onClick={() => setPOpen(false)}>
+          <form className="card modal" onClick={(e) => e.stopPropagation()} onSubmit={savePending}>
+            <h2>{pEditId ? 'Edit pending payment' : 'Add pending payment'}</h2>
+            <label>What is it for?</label>
+            <input value={pForm.title} onChange={(e) => setPForm({ ...pForm, title: e.target.value })} placeholder="e.g. Logo design, month 2 salary" required />
+            <div className="row">
+              <div><label>Amount you will get</label><input type="number" step="0.01" min="0" value={pForm.amount} onChange={(e) => setPForm({ ...pForm, amount: e.target.value })} required /></div>
+              <div><label>Currency</label>
+                <select value={pForm.currency} onChange={(e) => setPForm({ ...pForm, currency: e.target.value })}>
+                  <option value="USD">USD ($)</option><option value="BDT">BDT (৳)</option>
+                </select></div>
+            </div>
+            <label>Which project?</label>
+            <select value={pForm.project_id} onChange={(e) => setPForm({ ...pForm, project_id: e.target.value })}>
+              <option value="">No project</option>
+              {projects.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
+            </select>
+            <div className="row">
+              <div><label>Expected month</label><input type="month" value={pForm.expected_month} onChange={(e) => setPForm({ ...pForm, expected_month: e.target.value })} /></div>
+              <div><label>Days worked</label><input type="number" min="0" value={pForm.days_worked} onChange={(e) => setPForm({ ...pForm, days_worked: e.target.value })} /></div>
+            </div>
+            <label>Notes</label>
+            <textarea rows={3} value={pForm.notes} onChange={(e) => setPForm({ ...pForm, notes: e.target.value })} />
+            {error && <p className="error">{error}</p>}
+            <div className="row" style={{ marginTop: 18 }}>
+              <button className="btn">Save</button>
+              <button type="button" className="btn-ghost" onClick={() => setPOpen(false)}>Cancel</button>
             </div>
           </form>
         </div>
