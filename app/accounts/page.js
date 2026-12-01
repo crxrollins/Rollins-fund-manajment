@@ -15,7 +15,7 @@ const TYPES = {
   other: { label: 'Other', icon: '◆', from: '#2a2a2e', to: '#55555c' },
 };
 const empty = { name: '', type: 'bank', currency: 'USD', notes: '' };
-const emptyPending = { title: '', amount: '', currency: 'USD', project_id: '', expected_month: '', days_worked: '', notes: '' };
+const emptyPending = { title: '', amount: '', currency: 'USD', expected_month: '', days_worked: '', notes: '' };
 
 function toCurrency(tx, accCurrency) {
   const amount = Number(tx.amount || 0);
@@ -77,7 +77,6 @@ export default function Accounts() {
 
   const waiting = pending.filter((p) => p.status === 'pending');
   const pendingUSD = waiting.reduce((s, p) => s + (p.currency === 'USD' ? Number(p.amount) : Number(p.amount) / RATE), 0);
-  const projName = (id) => projects.find((p) => p.id === id)?.name || 'No project';
 
   const shown = accounts.filter((a) => tab === 'all' || a.type === tab);
   const tabs = ['all', ...Object.keys(TYPES).filter((k) => accounts.some((a) => a.type === k))];
@@ -101,8 +100,8 @@ export default function Accounts() {
   async function savePending(e) {
     e.preventDefault(); setError('');
     const payload = {
-      title: pForm.title, amount: Number(pForm.amount || 0), currency: pForm.currency,
-      project_id: pForm.project_id || null, expected_month: pForm.expected_month || null,
+      title: pForm.title.trim(), amount: Number(pForm.amount || 0), currency: pForm.currency,
+      expected_month: pForm.expected_month || null,
       days_worked: pForm.days_worked === '' ? null : Number(pForm.days_worked), notes: pForm.notes,
     };
     const q = pEditId ? supabase.from('pending_payments').update(payload).eq('id', pEditId) : supabase.from('pending_payments').insert(payload);
@@ -117,15 +116,18 @@ export default function Accounts() {
     load();
   }
 
+  // Marks the payment as received. If a saved project has exactly the same name,
+  // its "Total received" goes up by this amount. Otherwise only the pending entry is cleared.
   async function markReceived(p) {
     if (!confirm('Mark this payment as received?')) return;
     await supabase.from('pending_payments').update({ status: 'received' }).eq('id', p.id);
-    if (p.project_id) {
-      const { data } = await supabase.from('projects').select('received,currency').eq('id', p.project_id).maybeSingle();
+    const match = projects.find((x) => (x.name || '').trim().toLowerCase() === (p.title || '').trim().toLowerCase());
+    if (match) {
+      const { data } = await supabase.from('projects').select('received,currency').eq('id', match.id).maybeSingle();
       if (data) {
         let add = Number(p.amount);
         if (data.currency !== p.currency) add = data.currency === 'USD' ? add / RATE : add * RATE;
-        await supabase.from('projects').update({ received: Number(data.received || 0) + add }).eq('id', p.project_id);
+        await supabase.from('projects').update({ received: Number(data.received || 0) + add }).eq('id', match.id);
       }
     }
     load();
@@ -133,7 +135,7 @@ export default function Accounts() {
 
   function editPending(p) {
     setPForm({
-      title: p.title, amount: String(p.amount), currency: p.currency, project_id: p.project_id || '',
+      title: p.title, amount: String(p.amount), currency: p.currency,
       expected_month: p.expected_month || '', days_worked: p.days_worked ?? '', notes: p.notes || '',
     });
     setPEditId(p.id); setPOpen(true);
@@ -228,12 +230,11 @@ export default function Accounts() {
         ) : (
           <div className="table-wrap">
             <table>
-              <thead><tr><th>For</th><th>Project</th><th>Expected</th><th>Days</th><th style={{ textAlign: 'right' }}>Amount</th><th></th></tr></thead>
+              <thead><tr><th>Project</th><th>Expected</th><th>Days</th><th style={{ textAlign: 'right' }}>Amount</th><th></th></tr></thead>
               <tbody>
                 {waiting.map((p) => (
                   <tr key={p.id}>
                     <td><b>{p.title}</b>{p.notes && <div className="sub" style={{ marginBottom: 0, fontSize: 12 }}>{p.notes}</div>}</td>
-                    <td>{projName(p.project_id)}</td>
                     <td>{p.expected_month || '-'}</td>
                     <td>{p.days_worked ?? '-'}</td>
                     <td style={{ textAlign: 'right', fontWeight: 700 }} className="amber">{money(p.amount, p.currency)}</td>
@@ -310,8 +311,11 @@ export default function Accounts() {
         <div className="modal-bg" onClick={() => setPOpen(false)}>
           <form className="card modal" onClick={(e) => e.stopPropagation()} onSubmit={savePending}>
             <h2>{pEditId ? 'Edit pending payment' : 'Add pending payment'}</h2>
-            <label>What is it for?</label>
-            <input value={pForm.title} onChange={(e) => setPForm({ ...pForm, title: e.target.value })} placeholder="e.g. Logo design, month 2 salary" required />
+            <label>Project name</label>
+            <input list="project-names" value={pForm.title} onChange={(e) => setPForm({ ...pForm, title: e.target.value })} placeholder="Type any project name" required />
+            <datalist id="project-names">
+              {projects.map((p) => <option key={p.id} value={p.name} />)}
+            </datalist>
             <div className="row">
               <div><label>Amount you will get</label><input type="number" step="0.01" min="0" value={pForm.amount} onChange={(e) => setPForm({ ...pForm, amount: e.target.value })} required /></div>
               <div><label>Currency</label>
@@ -319,11 +323,6 @@ export default function Accounts() {
                   <option value="USD">USD ($)</option><option value="BDT">BDT (৳)</option>
                 </select></div>
             </div>
-            <label>Which project?</label>
-            <select value={pForm.project_id} onChange={(e) => setPForm({ ...pForm, project_id: e.target.value })}>
-              <option value="">No project</option>
-              {projects.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
-            </select>
             <div className="row">
               <div><label>Expected month</label><input type="month" value={pForm.expected_month} onChange={(e) => setPForm({ ...pForm, expected_month: e.target.value })} /></div>
               <div><label>Days worked</label><input type="number" min="0" value={pForm.days_worked} onChange={(e) => setPForm({ ...pForm, days_worked: e.target.value })} /></div>
